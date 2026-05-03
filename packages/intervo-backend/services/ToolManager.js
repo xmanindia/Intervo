@@ -1,10 +1,12 @@
 import { MCPTool } from '../tools/MCPTool.js';
+import RESTTool from '../tools/RESTTool.js';
 
 class ToolManager {
   constructor() {
     this.tools = new Map();
     this.toolsByType = new Map();
     this.toolCredentials = new Map(); // Map toolId -> credentials
+    this.customRESTTools = new Map(); // Map toolId -> CustomRESTTool from DB
   }
 
   // Initialize tools from orchestration flow nodes with database lookup
@@ -16,6 +18,7 @@ class ToolManager {
     // Load tool credentials from database if agentId is provided
     if (agentId) {
       await this.loadToolCredentials(agentId);
+      await this.loadCustomRESTTools(agentId);
     }
 
     orchestrationFlow.nodes.forEach(node => {
@@ -52,6 +55,23 @@ class ToolManager {
     }
   }
 
+  // Load Custom REST API tools from database
+  async loadCustomRESTTools(agentId) {
+    try {
+      const { default: CustomRESTTool } = await import('../models/CustomRESTTool.js');
+      const tools = await CustomRESTTool.findByAgent(agentId)
+        .select('+auth.username +auth.password +auth.apiKey');
+      
+      tools.forEach(tool => {
+        this.customRESTTools.set(tool.toolId, tool);
+      });
+      
+      console.log(`Loaded ${tools.length} Custom REST API tools for agent ${agentId}`);
+    } catch (error) {
+      console.error('Error loading Custom REST API tools:', error);
+    }
+  }
+
   addTool(toolConfig, nodeId) {
     try {
       let tool;
@@ -61,6 +81,9 @@ class ToolManager {
         // Inject credentials if available
         const enhancedConfig = this.enhanceToolConfigWithCredentials(toolConfig);
         tool = MCPTool.createTool(enhancedConfig);
+      } else if (this.isRESTTool(toolConfig)) {
+        // Handle Custom REST API tool
+        tool = this.createRESTTool(toolConfig);
       } else {
         // Handle other tool types here in the future
         tool = this.createGenericTool(toolConfig);
@@ -71,15 +94,33 @@ class ToolManager {
         this.tools.set(toolKey, tool);
         
         // Group by type for easier lookup
-        if (!this.toolsByType.has(tool.type)) {
-          this.toolsByType.set(tool.type, []);
+        const toolType = tool.type || 'unknown';
+        if (!this.toolsByType.has(toolType)) {
+          this.toolsByType.set(toolType, []);
         }
-        this.toolsByType.get(tool.type).push(tool);
+        this.toolsByType.get(toolType).push(tool);
         
-        console.log(`Tool registered: ${tool.name} (${tool.type}) for node ${nodeId}`);
+        console.log(`Tool registered: ${tool.name} (${toolType}) for node ${nodeId}`);
       }
     } catch (error) {
       console.error(`Failed to create tool for node ${nodeId}:`, error);
+    }
+  }
+
+  // Create REST Tool from config
+  createRESTTool(toolConfig) {
+    try {
+      // If we have the full tool data from DB, use it
+      if (toolConfig.toolId && this.customRESTTools.has(toolConfig.toolId)) {
+        const dbTool = this.customRESTTools.get(toolConfig.toolId);
+        return new RESTTool(dbTool.toObject());
+      }
+      
+      // Otherwise use the config directly
+      return new RESTTool(toolConfig);
+    } catch (error) {
+      console.error('Error creating REST tool:', error);
+      return null;
     }
   }
 
@@ -104,6 +145,12 @@ class ToolManager {
   isMCPTool(toolConfig) {
     const mcpTypes = ['calendly', 'google-calendar', 'outlook-calendar', 'mcp'];
     return mcpTypes.includes(toolConfig.type) || toolConfig.protocol === 'mcp';
+  }
+
+  isRESTTool(toolConfig) {
+    return toolConfig.type === 'custom-rest-api' || 
+           toolConfig.protocol === 'rest' ||
+           toolConfig.isCustomREST === true;
   }
 
   createGenericTool(toolConfig) {

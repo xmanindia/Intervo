@@ -159,6 +159,7 @@ const usageRouter = require("./routes/usageRouter");
 // const getActivitiesAdminRouter = require("./routes/getActivitiesAdminRouter");
 // const getToolsAdminRouter = require("./routes/getToolsAdminRouter");
 const toolsRouter = require("./routes/toolsRouter");
+const customRESTToolRouter = require("./routes/customRESTToolRouter");
 // const siteDataAdminRouter = require('./routes/siteDataAdminRouter');
 // const billingRouter = require('./routes/billing');
 const testRouter = require('./routes/testRouter');
@@ -216,9 +217,10 @@ app.use("/phone-number", phoneNumbersRouter);
 app.use("/get-voices",getVoicesRouter);
 // app.use("/get-admin-voices",getVoicesAdminRouter);
 app.use("/twilio",twilioRouter);
-app.use('/usage',usageRouter);
+app.use("/usage",usageRouter);
 // app.use("/get-admin-tools", getToolsAdminRouter);
 app.use("/get-tools", toolsRouter);
+app.use("/custom-rest-tools", customRESTToolRouter);
 
 
 

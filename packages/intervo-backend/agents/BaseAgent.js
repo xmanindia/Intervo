@@ -40,18 +40,18 @@ class BaseAgent {
   }
 
   async getAIService() {
+    // Use OpenAI service if tools are available (supports function calling)
+    if (this.toolManager && this.toolManager.getAllTools().length > 0) {
+      try {
+        return require('../services/openaiService');
+      } catch (error) {
+        console.warn('OpenAI service not available, falling back to default service');
+      }
+    }
+    
     switch (this.aiService) {
       default:
         return require('../services/groqAI');
-      //to avoid errors
-      // case 'groq':
-      //   return require('../services/groqAI');
-      // case 'openai':
-      //   return require('../services/openAI');
-      // case 'aiflow':
-      //   return require('../services/ai-flow');
-      // default:
-      //   throw new Error(`Unknown AI service: ${this.aiService}`);
     }
   }
 
@@ -70,12 +70,10 @@ class BaseAgent {
     };
 
     const missingEntities = this.checkRequiredEntities(matchedIntent, conversationState);
-    console.log('Missing entities:', missingEntities, 'for agent:', this.name);
 
     // Log missing entities if any
     if (missingEntities.length > 0) {
       const orchestrationManager = require('../services/OrchestrationManager');
-      // Try to get logger from global orchestration context if available
       if (global.orchestrationLogger) {
         await global.orchestrationLogger.logEntityMissing(
           missingEntities, 
@@ -83,6 +81,190 @@ class BaseAgent {
           this.name
         );
       }
+    }
+
+    const processPrompt = this.buildPrompt(dynamicInput, matchedIntent, conversationState, missingEntities);
+    
+    // Check if we have tools and should use OpenAI with function calling
+    const hasTools = this.toolManager && this.toolManager.getAllTools().length > 0;
+    let aiService;
+    let aiResponse;
+    
+    if (hasTools) {
+      // Use OpenAI service with function calling
+      try {
+        const openaiService = require('../services/openaiService');
+        const tools = this.getToolDefinitions();
+        
+        aiResponse = await openaiService.handleStream(processPrompt, {
+          model: this.llm?.model || 'gpt-4o-mini',
+          temperature: this.aiConfig.temperature || 0.7,
+          tools: tools.length > 0 ? tools : null,
+          systemPrompt: this.buildSystemPrompt()
+        });
+
+        // Check if the response contains tool calls
+        if (aiResponse.requiresToolCall) {
+          const toolResults = [];
+          
+          for (const toolCall of aiResponse.toolCalls) {
+            const result = await this.executeToolFromCall(toolCall);
+            toolResults.push({
+              toolCallId: toolCall.id,
+              result: result
+            });
+          }
+
+          // Get final response from LLM with tool results
+          const finalPrompt = this.buildPromptWithToolResults(
+            dynamicInput, 
+            matchedIntent, 
+            conversationState, 
+            missingEntities,
+            toolResults
+          );
+          
+          aiResponse = await openaiService.handleStream(finalPrompt, {
+            model: this.llm?.model || 'gpt-4o-mini',
+            temperature: this.aiConfig.temperature || 0.7,
+            systemPrompt: this.buildSystemPrompt()
+          });
+        }
+      } catch (error) {
+        console.error('Error using OpenAI with tools:', error);
+        // Fall back to default service
+        aiService = await this.getAIService();
+        aiResponse = await aiService.handleStream(processPrompt, { ...this.aiConfig });
+      }
+    } else {
+      aiService = await this.getAIService();
+      aiResponse = await aiService.handleStream(processPrompt, { ...this.aiConfig });
+    }
+    
+    const response = typeof aiResponse === 'string' ? aiResponse : aiResponse.content || "";
+    
+    // Extract KB assessment if present
+    let kbRequired = false;
+    let backchannel = null;
+    let mainResponse = response;
+    let kbResponsePromise = null;
+
+    // Log knowledge base eligibility check
+    const hasKbSources = !!this.knowledgeBase?.sources;
+    const hasSourceIds = this.knowledgeBase?.sources?.length > 0;
+    const kbEligible = hasSourceIds;
+
+    if (global.orchestrationLogger) {
+      await global.orchestrationLogger.logEntry({
+        type: 'kb_eligibility_check',
+        agent: this.name,
+        knowledgeBase: {
+          hasKbSources: hasKbSources,
+          sources: this.knowledgeBase?.sources || [],
+          hasSourceIds: hasSourceIds,
+          kbEligible: kbEligible
+        }
+      });
+    }
+
+    // Check knowledge base if any sources exist
+    if (this.knowledgeBase?.sources?.length > 0) {
+      const kbMatch = response.match(/<kb_assessment>\s*({[\s\S]*?})\s*<\/kb_assessment>/);
+      
+      if (global.orchestrationLogger) {
+        await global.orchestrationLogger.logEntry({
+          type: 'kb_assessment_extraction',
+          agent: this.name,
+          hasKbAssessmentTag: !!kbMatch,
+          rawResponse: response,
+          kbAssessmentMatch: kbMatch ? kbMatch[1] : null
+        });
+      }
+      
+      if (kbMatch) {
+        try {
+          const assessment = JSON.parse(kbMatch[1]);
+          kbRequired = assessment.requiresKB;
+          backchannel = assessment.requiresKB ? assessment.backchannel : null;
+          
+          if (global.orchestrationLogger) {
+            await global.orchestrationLogger.logEntry({
+              type: 'kb_assessment_result',
+              agent: this.name,
+              assessment: assessment,
+              kbRequired: kbRequired,
+              backchannel: backchannel
+            });
+          }
+          
+          // Remove the KB assessment from the main response
+          mainResponse = response.replace(/<kb_assessment>[\s\S]*?<\/kb_assessment>/, '').trim();
+
+          if (kbRequired) {
+            // Use the knowledgebase query service
+            const knowledgebaseQueryService = require('../services/knowledgebaseQueryService');
+            const formattedHistory = this.formatConversationHistory(conversationState.conversationHistory || []);
+            kbResponsePromise = knowledgebaseQueryService.queryKnowledgebase({
+              query: dynamicInput,
+              agentName: this.name,
+              sources: this.knowledgeBase.sources,
+              conversationHistory: formattedHistory,
+              config: {
+                llm_service: this.llm.provider,
+                model_name: this.llm.model,
+                temperature: this.aiConfig.temperature || 0.7,
+                rerank_model: "rerank-lite-1",
+                top_k: 3,
+                chunk_size: 1000,
+                chunk_overlap: 200
+              }
+            });
+             
+            if (global.orchestrationLogger) {
+              await global.orchestrationLogger.logEntry({
+                type: 'kb_query_initiated',
+                agent: this.name,
+                query: dynamicInput,
+                sources: this.knowledgeBase.sources
+              });
+            }
+          }
+        } catch (error) {
+          console.error('Error parsing KB assessment:', error);
+           
+          if (global.orchestrationLogger) {
+            await global.orchestrationLogger.logError('kb_assessment_parse_error', error, {
+              agentName: this.name,
+              kbAssessmentText: kbMatch[1]
+            });
+          }
+        }
+      }
+    }
+
+    const baseResponse = {
+      canProcess: true,
+      confidence: 0.8,
+      text: kbRequired ? backchannel : mainResponse,
+      agent: this.name,
+      intent: matchedIntent.name,
+      priority: kbRequired ? 'immediate' : 'normal',
+      order: 1,
+      missingEntities,
+      agentName: this.name,
+      knowledgeBase: this.knowledgeBase
+    };
+
+    if (kbRequired) {
+      return {
+        ...baseResponse,
+        kbRequired: true,
+        kbResponse: kbResponsePromise
+      };
+    }
+
+    return baseResponse;
+  }
     }
 
     const processPrompt = this.buildPrompt(dynamicInput, matchedIntent, conversationState, missingEntities);
@@ -513,6 +695,121 @@ class BaseAgent {
     }
     
     return 'default';
+  }
+
+  // Get OpenAI function definitions for all available tools
+  getToolDefinitions() {
+    if (!this.toolManager) return [];
+    
+    const tools = this.toolManager.getAllTools();
+    const definitions = [];
+    
+    tools.forEach(tool => {
+      if (tool.getOpenAIFunctionSchema) {
+        definitions.push(tool.getOpenAIFunctionSchema());
+      } else if (tool.type === 'custom-rest-api' && tool.getParameterSchema) {
+        // Generate schema for REST tools
+        const parameters = tool.getParameterSchema();
+        definitions.push({
+          name: tool.name.replace(/\s+/g, '_').toLowerCase(),
+          description: tool.description || `Call ${tool.name} API`,
+          parameters: {
+            type: 'object',
+            properties: parameters.reduce((acc, p) => {
+              acc[p.name] = {
+                type: p.type,
+                description: p.description
+              };
+              return acc;
+            }, {}),
+            required: parameters.filter(p => p.required).map(p => p.name)
+          }
+        });
+      }
+    });
+    
+    return definitions;
+  }
+
+  // Build system prompt for OpenAI
+  buildSystemPrompt() {
+    return `You are an AI Voice agent that helps converse with humans.
+    Tone: ${this.policies?.tone || 'friendly'}
+    Language: ${this.policies?.language || 'en-US'}
+    ${this.agentPrompt ? `Context: ${this.agentPrompt}` : ''}
+    
+    IMPORTANT: You are a voice agent, not a chat agent. Keep responses short and natural, as if speaking on a phone call.
+    When you have access to tools, use them to help the user. Execute tools when the user's request requires external data or actions.`;
+  }
+
+  // Execute a tool from an OpenAI tool call
+  async executeToolFromCall(toolCall) {
+    const toolName = toolCall.name || toolCall.function?.name;
+    const toolArgs = JSON.parse(toolCall.arguments || toolCall.function?.arguments || '{}');
+    
+    const tools = this.toolManager.getAllTools();
+    const tool = tools.find(t => 
+      t.name.replace(/\s+/g, '_').toLowerCase() === toolName || 
+      t.name === toolName
+    );
+    
+    if (!tool) {
+      throw new Error(`Tool ${toolName} not found`);
+    }
+    
+    console.log(`Executing tool ${tool.name} with args:`, toolArgs);
+    
+    try {
+      const result = await tool.execute(toolArgs);
+      
+      if (global.orchestrationLogger) {
+        await global.orchestrationLogger.logEntry({
+          type: 'tool_execution_success',
+          agent: this.name,
+          tool: tool.name,
+          arguments: toolArgs,
+          result: result
+        });
+      }
+      
+      return {
+        success: true,
+        toolName: tool.name,
+        result: result
+      };
+    } catch (error) {
+      if (global.orchestrationLogger) {
+        await global.orchestrationLogger.logError('tool_execution_error', error, {
+          agentName: this.name,
+          toolName: tool.name,
+          arguments: toolArgs
+        });
+      }
+      return {
+        success: false,
+        toolName: tool.name,
+        error: error.message
+      };
+    }
+  }
+
+  // Build prompt with tool results for final response generation
+  buildPromptWithToolResults(input, intent, conversationState, missingEntities, toolResults) {
+    const toolResultsText = toolResults.map(tr => 
+      `Tool: ${tr.result.toolName}\nResult: ${JSON.stringify(tr.result.result || tr.result.error)}`
+    ).join('\n\n');
+    
+    return `
+    User Input: "${input}"
+    
+    Intent: ${intent.name}
+    
+    Tool Results:
+    ${toolResultsText}
+    
+    Based on the tool results above, provide a natural voice response to the user. Keep it concise and conversational.
+    ${missingEntities.length > 0 ? `Note: Still need to collect: ${missingEntities.join(', ')}` : ''}
+    `;
   }
 
   async hasAvailableTools() {

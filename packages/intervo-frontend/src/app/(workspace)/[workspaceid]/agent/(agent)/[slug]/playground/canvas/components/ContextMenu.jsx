@@ -32,7 +32,7 @@ const AgentsTab = ({ onSelect }) => (
   </CommandGroup>
 );
 
-const ToolsTab = ({ onSelect }) => {
+const ToolsTab = ({ onSelect, onCustomRESTAPI }) => {
   const { tools } = usePlayground();
   return (
     <CommandGroup>
@@ -45,11 +45,17 @@ const ToolsTab = ({ onSelect }) => {
           {tool.name}
         </CommandItem>
       ))}
+      <CommandItem
+        className="py-2 px-2 rounded-sm text-base font-semibold border-t mt-1 pt-2"
+        onSelect={() => onCustomRESTAPI()}
+      >
+        + Custom REST API
+      </CommandItem>
     </CommandGroup>
   );
 };
 
-const ContextMenu = ({ onSelect }) => {
+const ContextMenu = ({ onSelect, onCustomRESTAPI }) => {
   return (
     <div className="w-64 bg-white shadow-lg rounded-lg max-h-[85vh] overflow-hidden">
       <Command className="border-none">
@@ -70,7 +76,7 @@ const ContextMenu = ({ onSelect }) => {
               <AgentsTab onSelect={onSelect} />
             </TabsContent>
             <TabsContent value="tools">
-              <ToolsTab onSelect={onSelect} />
+              <ToolsTab onSelect={onSelect} onCustomRESTAPI={onCustomRESTAPI} />
             </TabsContent>
           </Tabs>
         </CommandList>
